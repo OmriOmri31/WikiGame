@@ -467,8 +467,11 @@ export default function HomeScreen({ user, redirectError, onStart, onFreePlay, o
           {user ? <h2 className="greeting">שלום, {greeting}</h2> : null}
           <button className="primary" type="button" onClick={startGame}>משחק יומי</button>
           <button className="secondary" type="button" onClick={() => setChooserOpen(true)}>משחק חופשי</button>
-          <button className="text-button home-board-link" type="button" onClick={onLeaderboard}>
+          <button className="text-button home-board-link home-results-button" type="button" onClick={onLeaderboard}>
             תוצאות
+            <svg className="home-results-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+              <path fill="currentColor" d="M6.22 2.72a.75.75 0 0 1 1.06 0l5 5a.75.75 0 0 1 0 1.06l-5 5a.75.75 0 1 1-1.06-1.06L10.69 8 6.22 3.78a.75.75 0 0 1 0-1.06Z" />
+            </svg>
           </button>
           {onDesk ? (
             <button className="text-button home-board-link" type="button" onClick={onDesk}>
