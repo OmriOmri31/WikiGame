@@ -13,7 +13,16 @@ import { israelMidnightMs, liveDailyPair } from '../src/dailyPair.js';
 import { canonicalTitle, WIKI_BOT_NAME, WIKI_BOT_UID, botScoreId } from '../src/wikiBot.js';
 import { REASONER_NAME, REASONER_UID, reasonerScoreId } from '../src/reasonerBot.js';
 import { geminiComplete } from '../src/geminiDirect.js';
-import { BFS_MAX_ATTEMPTS, MAX_REDRAWS, confirmBfsResult, runBfs, solvePair } from '../src/lotteryBots.js';
+import {
+  BFS_MAX_ATTEMPTS,
+  MAX_REDRAWS,
+  confirmBfsResult,
+  replaceMissingPair,
+  runBfs,
+  solvePair,
+  titlesExist,
+} from '../src/lotteryBots.js';
+import { planRun } from '../src/lotteryPlan.js';
 import {
   LOTTERY_DAYS,
   appendPairs,
@@ -69,6 +78,18 @@ async function solveSlot(slot, slots, blocked) {
 async function usedBlocked() {
   const snap = await usedRef().get();
   return usedTitleSet(snap.exists ? snap.get('titles') : []);
+}
+
+// A queued pair whose article was deleted since it was drawn is replaced before anything else
+// reads its titles (the search, canonicalTitle). A new pair is drawn up to MAX_REDRAWS times.
+async function ensureExistingPair(slot, slots) {
+  const blocked = await usedBlocked();
+  return replaceMissingPair(slot, {
+    draw: async (current) => {
+      const taken = takenPairKeys([...slots, current]);
+      return drawDistinctPair(taken, new Date(), blocked);
+    },
+  });
 }
 
 async function polishBfs(slot) {
@@ -229,6 +250,15 @@ async function createBotScores(slot, start, goal, stamp) {
   }
 }
 
+async function canonicalOrEmpty(title) {
+  try {
+    return await canonicalTitle(title);
+  } catch (error) {
+    if (error?.code === 'missingtitle') return '';
+    throw error;
+  }
+}
+
 // Every pair and its bot scores are stamped at 00:00 Israel time of their day, whenever the job
 // actually runs. That keeps the score ids the same for the evening staging and the publish.
 async function publishSlot(slot, dateKey) {
@@ -268,8 +298,8 @@ async function stageTomorrow(today) {
   const board = await loadBoard();
   const queued = board.slots[0];
   if (staged?.dateKey === tomorrow && queued?.dateKey === tomorrow
-    && sameTitle(staged.startArticleTitle, await canonicalTitle(queued.startTitle))
-    && sameTitle(staged.targetArticleTitle, await canonicalTitle(queued.goalTitle))) {
+    && sameTitle(staged.startArticleTitle, await canonicalOrEmpty(queued.startTitle))
+    && sameTitle(staged.targetArticleTitle, await canonicalOrEmpty(queued.goalTitle))) {
     console.log(`already staged ${tomorrow}`);
     return;
   }
@@ -283,9 +313,14 @@ async function stageTomorrow(today) {
     console.log(`queue head is ${head?.dateKey || 'empty'}, not ${tomorrow}`);
     return;
   }
-  if (botMissing(head.bfs) || botMissing(head.reasoner)) {
-    console.log(`solving ${head.startTitle} -> ${head.goalTitle}`);
-    slots[0] = await solveSlot(head, slots, await usedBlocked());
+  const existing = await ensureExistingPair(head, slots);
+  if (existing !== head) {
+    slots[0] = existing;
+    await saveBoard(slots, board.publishedDateKey);
+  }
+  if (botMissing(slots[0].bfs) || botMissing(slots[0].reasoner)) {
+    console.log(`solving ${slots[0].startTitle} -> ${slots[0].goalTitle}`);
+    slots[0] = await solveSlot(slots[0], slots, await usedBlocked());
     await saveBoard(slots, board.publishedDateKey);
   }
   const polished = await polishBfs(slots[0]);
@@ -346,22 +381,29 @@ async function restorePublished(board, today) {
   console.log(`restored ${kept.startTitle} -> ${kept.goalTitle}`);
 }
 
-const STAGE_FROM_HOUR = 20;
+// A failure to stage tomorrow's pair used to be only printed, so the job stayed green and nobody
+// knew until midnight. The run still goes on to publish (that matters more), then ends red.
+let stagingError = null;
 
 async function main() {
   const hour = israelHour(new Date());
   const manual = process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' || process.env.LOTTERY_FORCE === '1';
-  if (hour >= STAGE_FROM_HOUR) {
+  const publishedToday = (await loadBoard()).publishedDateKey === israelDateKey(new Date());
+  const plan = planRun({ hour, manual, publishedToday });
+  if (plan.stage) {
     try {
       await stageTomorrow(israelDateKey(new Date()));
     } catch (error) {
       console.error(error);
+      stagingError = error;
+      console.error(`::error title=Staging tomorrow's pair failed::${error?.message || error}`);
     }
-    if (hour !== 23 && !manual) return;
-  } else if (!manual && hour > 6) {
-    console.log('not near midnight in Israel');
+  }
+  if (!plan.publish) {
+    console.log(hour >= 20 ? 'evening run, nothing more to do' : 'not near midnight in Israel, today is already published');
     return;
   }
+  if (hour > 6 && hour !== 23 && !manual) console.log("catch-up: today's pair was never published");
   await waitForIsraelMidnight();
   const now = new Date();
   const today = israelDateKey(now);
@@ -376,9 +418,14 @@ async function main() {
   const slots = board.slots.slice();
   const head = slots[0];
   if (!head?.startTitle || !head?.goalTitle) throw new Error('empty queue');
-  if (botMissing(head.bfs) || botMissing(head.reasoner)) {
-    console.log(`solving ${head.startTitle} -> ${head.goalTitle}`);
-    slots[0] = await solveSlot(head, slots, await usedBlocked());
+  const existing = await ensureExistingPair(head, slots);
+  if (existing !== head) {
+    slots[0] = existing;
+    await saveBoard(slots, board.publishedDateKey);
+  }
+  if (botMissing(slots[0].bfs) || botMissing(slots[0].reasoner)) {
+    console.log(`solving ${slots[0].startTitle} -> ${slots[0].goalTitle}`);
+    slots[0] = await solveSlot(slots[0], slots, await usedBlocked());
     await saveBoard(slots, board.publishedDateKey);
   }
 
@@ -479,11 +526,18 @@ async function dryRun() {
     if (result.gaveUp) return `gave up after ${result.pagesVisited}`;
     return `${result.pagesVisited} pages${result.checked ? '' : ' (unchecked)'}${result.attempts > 1 ? ` (attempt ${result.attempts})` : ''}`;
   };
-  board.slots.forEach((slot) => {
+  const plan = planRun({
+    hour: israelHour(now),
+    manual: process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' || process.env.LOTTERY_FORCE === '1',
+    publishedToday: board.publishedDateKey === today,
+  });
+  console.log(`a real run now would: ${plan.stage ? 'stage tomorrow, ' : ''}${plan.publish ? 'publish today' : 'do nothing'}`);
+  for (const slot of board.slots) {
     const missing = slotNeedsSolving(slot);
     const redrawn = slot.redrawn ? ` | redrawn ${slot.redrawn.count}x from ${slot.redrawn.startTitle} -> ${slot.redrawn.goalTitle}` : '';
-    console.log(`slot ${slot.dateKey}: ${slot.startTitle} -> ${slot.goalTitle} | bfs ${describe(slot.bfs)} | reasoner ${describe(slot.reasoner)}${redrawn}${missing ? ' | WOULD SOLVE' : ''}`);
-  });
+    const gone = (await titlesExist(slot.startTitle, slot.goalTitle)) ? '' : ' | ARTICLE MISSING, WOULD REDRAW';
+    console.log(`slot ${slot.dateKey}: ${slot.startTitle} -> ${slot.goalTitle} | bfs ${describe(slot.bfs)} | reasoner ${describe(slot.reasoner)}${redrawn}${gone}${missing ? ' | WOULD SOLVE' : ''}`);
+  }
 }
 
 async function run() {
@@ -498,7 +552,7 @@ async function run() {
     console.error(error);
   }
   // A search that ran out of time may still have requests open.
-  process.exit(0);
+  process.exit(stagingError ? 1 : 0);
 }
 
 const entry = process.argv[1];

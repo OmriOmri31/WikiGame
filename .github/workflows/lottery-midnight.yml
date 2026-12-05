@@ -5,7 +5,8 @@ on:
     # GitHub starts scheduled runs late and sometimes skips them, so nothing depends on one run.
     # Evening runs (from 20:00 Israel time, either UTC+3 or UTC+2) stage tomorrow's pair and its
     # bot scores in daily/articles.next, stamped at 00:00. The site switches to it at midnight by
-    # itself. The 23:xx run also waits for 00:00 and publishes. Runs after midnight are catch-ups.
+    # itself. The 23:xx run also waits for 00:00 and publishes. Runs after midnight are catch-ups,
+    # and so are the daytime runs: they publish only if today's pair was never published.
     # The script reads the hour in Asia/Jerusalem, so these UTC times work across DST, and every
     # step is idempotent (date keys and fixed score ids).
     - cron: '7 17 * * *'
@@ -19,6 +20,8 @@ on:
     - cron: '40 22 * * *'
     - cron: '17 0 * * *'
     - cron: '17 2 * * *'
+    - cron: '17 7 * * *'
+    - cron: '17 11 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
