@@ -2658,6 +2658,35 @@ body:has(.stage-home) { background: #ffffff; }
   text-align: center;
 }
 
+/* Tertiary home action: same shape as the outlined secondary button, quieter than the two play CTAs. */
+.stage-home .home-results-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 48px;
+  margin-top: 10px;
+  padding: 10px 16px;
+  border-radius: 14px;
+  background: transparent;
+  color: var(--home-ink);
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+  box-shadow: inset 0 0 0 1.5px var(--home-ink);
+}
+
+.stage-home .home-results-chevron {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+[dir="rtl"] .stage-home .home-results-chevron {
+  transform: scaleX(-1);
+}
+
 .home-more {
   position: relative;
   margin-top: 18px;
@@ -2685,7 +2714,8 @@ body:has(.stage-home) { background: #ffffff; }
 
 @media (hover: hover) {
   .stage-home .primary:hover:not(:disabled) { background: var(--home-blue-pressed); }
-  .stage-home .secondary:hover:not(:disabled) {
+  .stage-home .secondary:hover:not(:disabled),
+  .stage-home .home-results-button:hover {
     background: color-mix(in srgb, var(--home-blue) 10%, transparent);
   }
 }
@@ -2717,7 +2747,8 @@ html[data-theme="dark"] .stage.stage-home {
 
 html[data-theme="dark"] body:has(.stage-home) { background: #111111; }
 
-html[data-theme="dark"] .stage-home .secondary {
+html[data-theme="dark"] .stage-home .secondary,
+html[data-theme="dark"] .stage-home .home-results-button {
   box-shadow: inset 0 0 0 1.5px rgba(244, 244, 245, 0.85);
 }
 
@@ -2732,6 +2763,7 @@ html[data-theme="dark"] .stage-home input {
 @media (prefers-contrast: more) {
   .stage-home .primary,
   .stage-home .secondary,
+  .stage-home .home-results-button,
   .home-more::before {
     border: 1px solid var(--home-ink);
   }
