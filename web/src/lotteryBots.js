@@ -1,4 +1,5 @@
-import { clickableVias, findShortestPath, WIKI_BOT_MAX_PAGES } from './wikiBot.js';
+import { canonicalTitle, clickableVias, findShortestPath, WIKI_BOT_MAX_PAGES } from './wikiBot.js';
+import { redrawnSlot } from './lotteryModel.js';
 import { normalizeTitle } from './wikipedia.js';
 import { playReasoner } from './reasonerPlay.js';
 
@@ -24,11 +25,14 @@ export const BFS_MAX_ATTEMPTS = 3;
 export const BFS_TIMEOUT_ERROR = 'החיפוש לא הסתיים תוך 3 דקות';
 export const MAX_REDRAWS = 3;
 
-export async function runBfs(start, goal, { timeLimitMs = BFS_TIME_LIMIT_MS } = {}) {
+export const BFS_MISSING_ERROR = 'הערך לא קיים בוויקיפדיה';
+
+// `search` is a parameter only so the tests can stand in for Wikipedia.
+export async function runBfs(start, goal, { timeLimitMs = BFS_TIME_LIMIT_MS, search = findShortestPath } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeLimitMs);
   try {
-    const found = await findShortestPath(start, goal, { maxPages: WIKI_BOT_MAX_PAGES, signal: controller.signal });
+    const found = await search(start, goal, { maxPages: WIKI_BOT_MAX_PAGES, signal: controller.signal });
     if (!found) {
       return {
         status: 'gave-up',
@@ -57,6 +61,9 @@ export async function runBfs(start, goal, { timeLimitMs = BFS_TIME_LIMIT_MS } = 
     };
   } catch (error) {
     if (controller.signal.aborted) return { ...failed(BFS_TIMEOUT_ERROR), timedOut: true };
+    // Wikipedia says one of the two articles does not exist (deleted, renamed away). No search can
+    // ever succeed on that pair, so this is not a failure to retry.
+    if (error?.code === 'missingtitle') return { ...failed(BFS_MISSING_ERROR), missingTitle: true };
     console.error(error);
     return failed('החיפוש נכשל');
   } finally {
@@ -70,9 +77,10 @@ function foundRoute(result) {
 
 // Both bots on one pair. The search is run up to BFS_MAX_ATTEMPTS times while it fails (time limit,
 // errors) or says "no route" although the reasoner found one. noPath is true only when the search
-// went through every page it could reach without errors and the reasoner found no route either;
-// the caller then draws a new pair. onAttempt(n) reports which attempt is running.
-export async function solvePair(start, goal, complete, { bfs: known, reasoner: knownReasoner, onBfs, onReasoner, onAttempt, skipReasoner = false } = {}) {
+// went through every page it could reach without errors and the reasoner found no route either,
+// or when Wikipedia says one of the articles does not exist; the caller then draws a new pair.
+// onAttempt(n) reports which attempt is running.
+export async function solvePair(start, goal, complete, { bfs: known, reasoner: knownReasoner, onBfs, onReasoner, onAttempt, skipReasoner = false, search } = {}) {
   const reasonerTask = skipReasoner || (knownReasoner && knownReasoner.status !== 'error')
     ? Promise.resolve(skipReasoner ? null : knownReasoner)
     : runReasoner(start, goal, complete).then(async (result) => {
@@ -84,8 +92,12 @@ export async function solvePair(start, goal, complete, { bfs: known, reasoner: k
   if (!bfs) {
     for (let attempt = 1; attempt <= BFS_MAX_ATTEMPTS; attempt += 1) {
       onAttempt?.(attempt);
-      bfs = { ...(await runBfs(start, goal)), attempts: attempt };
+      bfs = { ...(await runBfs(start, goal, search ? { search } : undefined)), attempts: attempt };
       if (foundRoute(bfs)) break;
+      if (bfs.missingTitle) {
+        await onBfs?.(bfs);
+        return { bfs, reasoner: null, noPath: true };
+      }
       if (bfs.gaveUp) {
         const reasoner = await reasonerTask;
         if (!foundRoute(reasoner)) {
@@ -176,4 +188,30 @@ export async function askDeskModel(user, prompt, schema, maxOutputTokens) {
     throw failedCall;
   }
   return { json: body.json, cost: body.cost || { usd: 0, input: 0, output: 0, thoughts: 0 } };
+}
+
+// A pair counts as existing when both titles resolve on Wikipedia. Only a definite "missing" answer
+// gives false; a network or API failure throws, so the run fails and is repeated, never redrawn.
+export async function titlesExist(start, goal, resolve = canonicalTitle) {
+  try {
+    await resolve(start);
+    await resolve(goal);
+    return true;
+  } catch (error) {
+    if (error?.code === 'missingtitle') return false;
+    throw error;
+  }
+}
+
+// A queued pair whose article was deleted since it was drawn is replaced by a new pair (marked
+// redrawn on the desk), up to MAX_REDRAWS times. `draw(slot)` returns { start, goal }.
+export async function replaceMissingPair(slot, { exists = titlesExist, draw, maxRedraws = MAX_REDRAWS }) {
+  let next = slot;
+  for (let redraws = 0; ; redraws += 1) {
+    if (await exists(next.startTitle, next.goalTitle)) return next;
+    if (redraws >= maxRedraws) throw new Error(`no existing pair for ${slot.dateKey}`);
+    const pair = await draw(next);
+    console.log(`missing article ${next.startTitle} -> ${next.goalTitle}, redrawn as ${pair.start} -> ${pair.goal}`);
+    next = redrawnSlot(next, pair);
+  }
 }
