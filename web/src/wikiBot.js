@@ -51,11 +51,21 @@ function backoffMs(attempt) {
   return Math.min(retryPolicy.maxDelayMs, retryPolicy.baseDelayMs * (2 ** attempt));
 }
 
-function requestSignal(signal) {
-  if (!retryPolicy.timeoutMs || typeof AbortSignal.timeout !== 'function') return signal;
-  const timeout = AbortSignal.timeout(retryPolicy.timeoutMs);
-  if (!signal) return timeout;
-  return typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : signal;
+// The request's own time limit (retryPolicy.timeoutMs), joined with the caller's signal. Uses a plain
+// timer, which keeps the process alive until it fires or the request ends.
+function requestGuard(signal) {
+  if (!retryPolicy.timeoutMs) return { signal, done() {} };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), retryPolicy.timeoutMs);
+  const onAbort = () => controller.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  return {
+    signal: controller.signal,
+    done() {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    },
+  };
 }
 
 // params.signal (an AbortSignal) stops a search that ran out of time, so it doesn't keep
@@ -74,16 +84,20 @@ async function wikiGet(allParams, attempt = 0) {
 
   let response;
   let data;
+  const guard = requestGuard(signal);
   try {
-    response = await fetch(url, { headers: WIKI_HEADERS, signal: requestSignal(signal) });
+    response = await fetch(url, { headers: WIKI_HEADERS, signal: guard.signal });
     if (response.ok) data = await response.json();
   } catch (error) {
+    guard.done();
     if (signal?.aborted) throw stopped();
     if (attempt < retryPolicy.networkRetries) {
       await sleep(backoffMs(attempt), signal);
       return wikiGet(allParams, attempt + 1);
     }
     throw error;
+  } finally {
+    guard.done();
   }
   if ((response.status === 429 || response.status >= 500) && attempt < Math.max(5, retryPolicy.networkRetries)) {
     const retryAfter = Number(response.headers.get('retry-after'));
