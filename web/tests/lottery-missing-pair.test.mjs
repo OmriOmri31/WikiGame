@@ -3,11 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BFS_MAX_ATTEMPTS,
-  MAX_REDRAWS,
-  replaceMissingPair,
   runBfs,
   solvePair,
-  titlesExist,
 } from '../src/lotteryBots.js';
 import { planRun } from '../src/lotteryPlan.js';
 
@@ -87,69 +84,6 @@ test('a genuine "no route" still needs the reasoner to agree before the pair is 
     reasoner: { status: 'done', gaveUp: false, path: ['א', 'ב'] },
   });
   assert.equal(found.noPath, false);
-});
-
-test('titlesExist: false only for a definite missing answer', async () => {
-  const resolve = async (title) => {
-    if (title === 'גמור') throw missingError();
-    if (title === 'רשת') throw new Error('network down');
-    return title;
-  };
-  assert.equal(await titlesExist('חי', 'חי2', resolve), true);
-  assert.equal(await titlesExist('גמור', 'חי', resolve), false);
-  assert.equal(await titlesExist('חי', 'גמור', resolve), false);
-  await assert.rejects(() => titlesExist('רשת', 'חי', resolve), /network down/);
-});
-
-test('replaceMissingPair keeps an existing pair as it is', async () => {
-  const slot = { dateKey: '2026-12-05', startTitle: 'א', goalTitle: 'ב', bfs: null, reasoner: null, redrawn: null };
-  const same = await replaceMissingPair(slot, {
-    exists: async () => true,
-    draw: async () => { throw new Error('must not draw'); },
-  });
-  assert.equal(same, slot);
-});
-
-test('replaceMissingPair redraws a deleted pair, marks it redrawn and clears old results', async () => {
-  const slot = {
-    dateKey: '2026-12-05',
-    startTitle: 'עידן בורוליה',
-    goalTitle: 'סטיבי וונדר',
-    bfs: { status: 'error' },
-    reasoner: { status: 'error' },
-    redrawn: null,
-  };
-  const draws = [{ start: 'גמור', goal: 'ב' }, { start: 'חתול', goal: 'כלב' }];
-  const exists = async (start) => start !== 'עידן בורוליה' && start !== 'גמור';
-  const next = await replaceMissingPair(slot, { exists, draw: async () => draws.shift() });
-  assert.equal(next.startTitle, 'חתול');
-  assert.equal(next.goalTitle, 'כלב');
-  assert.equal(next.dateKey, '2026-12-05');
-  assert.equal(next.bfs, null);
-  assert.equal(next.reasoner, null);
-  assert.deepEqual(next.redrawn, { startTitle: 'עידן בורוליה', goalTitle: 'סטיבי וונדר', count: 2 });
-});
-
-test('replaceMissingPair gives up (and the job fails loudly) after MAX_REDRAWS', async () => {
-  let draws = 0;
-  await assert.rejects(
-    () => replaceMissingPair(
-      { dateKey: '2026-12-05', startTitle: 'א', goalTitle: 'ב' },
-      { exists: async () => false, draw: async () => { draws += 1; return { start: 'ג', goal: 'ד' }; } },
-    ),
-    /no existing pair/,
-  );
-  assert.equal(draws, MAX_REDRAWS);
-});
-
-test('replaceMissingPair lets a network failure through (the run fails and is repeated)', async () => {
-  await assert.rejects(
-    () => replaceMissingPair(
-      { dateKey: '2026-12-05', startTitle: 'א', goalTitle: 'ב' },
-      { exists: async () => { throw new Error('network down'); }, draw: async () => ({ start: 'ג', goal: 'ד' }) },
-    ),
-    /network down/,
-  );
 });
 
 test('planRun: midnight hours always publish, evenings stage, daytime publishes only as a catch-up', () => {

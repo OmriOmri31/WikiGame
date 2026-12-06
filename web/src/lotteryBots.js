@@ -1,5 +1,4 @@
 import { canonicalTitle, clickableVias, findShortestPath, WIKI_BOT_MAX_PAGES } from './wikiBot.js';
-import { redrawnSlot } from './lotteryModel.js';
 import { normalizeTitle } from './wikipedia.js';
 import { playReasoner } from './reasonerPlay.js';
 
@@ -190,28 +189,21 @@ export async function askDeskModel(user, prompt, schema, maxOutputTokens) {
   return { json: body.json, cost: body.cost || { usd: 0, input: 0, output: 0, thoughts: 0 } };
 }
 
-// A pair counts as existing when both titles resolve on Wikipedia. Only a definite "missing" answer
-// gives false; a network or API failure throws, so the run fails and is repeated, never redrawn.
-export async function titlesExist(start, goal, resolve = canonicalTitle) {
+// The route a search found days ago can be gone: links change, pages get deleted. Looks at every
+// hop again. Returns { bfs, stale }: stale is true only when Wikipedia says a hop is no longer a
+// clickable link (or a page of the route no longer exists); then the search has to run again. A
+// network or API failure is thrown (never read as "stale"), so the run fails and is repeated.
+export async function recheckBfs(result, verify = clickableVias) {
+  if (!result || result.status !== 'done' || result.gaveUp) return { bfs: result, stale: false };
+  const path = Array.isArray(result.path) ? result.path.map((title) => normalizeTitle(title)) : [];
+  if (path.length < 2) return { bfs: result, stale: false };
+  let notes;
   try {
-    await resolve(start);
-    await resolve(goal);
-    return true;
+    notes = await verify(path);
   } catch (error) {
-    if (error?.code === 'missingtitle') return false;
+    if (error?.code === 'missingtitle') return { bfs: null, stale: true };
     throw error;
   }
-}
-
-// A queued pair whose article was deleted since it was drawn is replaced by a new pair (marked
-// redrawn on the desk), up to MAX_REDRAWS times. `draw(slot)` returns { start, goal }.
-export async function replaceMissingPair(slot, { exists = titlesExist, draw, maxRedraws = MAX_REDRAWS }) {
-  let next = slot;
-  for (let redraws = 0; ; redraws += 1) {
-    if (await exists(next.startTitle, next.goalTitle)) return next;
-    if (redraws >= maxRedraws) throw new Error(`no existing pair for ${slot.dateKey}`);
-    const pair = await draw(next);
-    console.log(`missing article ${next.startTitle} -> ${next.goalTitle}, redrawn as ${pair.start} -> ${pair.goal}`);
-    next = redrawnSlot(next, pair);
-  }
+  if (!notes.ok || notes.via.length !== path.length - 1) return { bfs: null, stale: true };
+  return { bfs: { ...result, path, pathVia: notes.via, checked: true, error: '' }, stale: false };
 }

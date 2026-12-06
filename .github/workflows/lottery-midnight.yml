@@ -9,6 +9,10 @@ on:
     # and so are the daytime runs: they publish only if today's pair was never published.
     # The script reads the hour in Asia/Jerusalem, so these UTC times work across DST, and every
     # step is idempotent (date keys and fixed score ids).
+    # Every run also checks the queue and today's live pair for a deleted article and fixes it, so
+    # the daytime runs, about every two hours, are the health check too. A run that finishes with no
+    # failed step writes a heartbeat the Netlify watchdog reads (it emails the owner if the
+    # schedule itself stops, e.g. GitHub disables it after 60 days without repository activity).
     - cron: '7 17 * * *'
     - cron: '7 18 * * *'
     - cron: '37 18 * * *'
@@ -20,8 +24,12 @@ on:
     - cron: '40 22 * * *'
     - cron: '17 0 * * *'
     - cron: '17 2 * * *'
+    - cron: '17 5 * * *'
     - cron: '17 7 * * *'
+    - cron: '17 9 * * *'
     - cron: '17 11 * * *'
+    - cron: '17 13 * * *'
+    - cron: '17 15 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
