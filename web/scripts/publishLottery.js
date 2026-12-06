@@ -10,27 +10,45 @@ import {
   sameTitle,
 } from '../src/wikipedia.js';
 import { israelMidnightMs, liveDailyPair } from '../src/dailyPair.js';
-import { canonicalTitle, WIKI_BOT_NAME, WIKI_BOT_UID, botScoreId } from '../src/wikiBot.js';
+import {
+  canonicalTitle,
+  configureWikiRetry,
+  confirmedArticle,
+  WIKI_BOT_NAME,
+  WIKI_BOT_UID,
+  botScoreId,
+} from '../src/wikiBot.js';
 import { REASONER_NAME, REASONER_UID, reasonerScoreId } from '../src/reasonerBot.js';
 import { geminiComplete } from '../src/geminiDirect.js';
 import {
   BFS_MAX_ATTEMPTS,
-  MAX_REDRAWS,
   confirmBfsResult,
-  replaceMissingPair,
+  recheckBfs,
   runBfs,
   solvePair,
-  titlesExist,
 } from '../src/lotteryBots.js';
+import {
+  drawWithFallback,
+  livePairGone,
+  pairProblem,
+  pickFallbackPair,
+  redateSlots,
+  replaceInvalidPair,
+  retryTransient,
+  slotsNeedRedating,
+  solveWithRedraws,
+} from '../src/lotteryHeal.js';
 import { planRun } from '../src/lotteryPlan.js';
 import {
   LOTTERY_DAYS,
   appendPairs,
+  blankSlot,
+  fillBlankSlots,
   normalizeBoard,
-  redrawnSlot,
   shiftBoard,
   takenPairKeys,
 } from '../src/lotteryModel.js';
+import { easyTitles } from '../src/easyPool.js';
 import {
   USED_COLLECTION,
   USED_DOCUMENT,
@@ -57,39 +75,47 @@ function botMissing(result) {
   return !result || result.status === 'error';
 }
 
-// Both bots on a slot. When the pair turns out to have no route at all, a new pair is drawn for
-// the slot (marked redrawn on the desk) and solved, up to MAX_REDRAWS times.
-async function solveSlot(slot, slots, blocked) {
-  let next = { ...slot };
-  for (let redraws = 0; ; redraws += 1) {
-    const solved = await solvePair(next.startTitle, next.goalTitle, geminiComplete, {
-      bfs: next.bfs,
-      reasoner: next.reasoner,
-    });
-    next = { ...next, bfs: solved.bfs, reasoner: solved.reasoner };
-    if (!solved.noPath || redraws >= MAX_REDRAWS) return next;
-    const taken = takenPairKeys([...slots, next]);
-    const pair = await drawDistinctPair(taken, new Date(), blocked);
-    console.log(`no route ${next.startTitle} -> ${next.goalTitle}, redrawn as ${pair.start} -> ${pair.goal}`);
-    next = redrawnSlot(next, pair);
-  }
-}
-
 async function usedBlocked() {
   const snap = await usedRef().get();
   return usedTitleSet(snap.exists ? snap.get('titles') : []);
 }
 
-// A queued pair whose article was deleted since it was drawn is replaced before anything else
-// reads its titles (the search, canonicalTitle). A new pair is drawn up to MAX_REDRAWS times.
-async function ensureExistingPair(slot, slots) {
-  const blocked = await usedBlocked();
-  return replaceMissingPair(slot, {
-    draw: async (current) => {
-      const taken = takenPairKeys([...slots, current]);
-      return drawDistinctPair(taken, new Date(), blocked);
-    },
+// Well-known articles that ship with the site (web/public/easy-pool.json). When the popular-articles
+// list cannot give a usable pair, a pair comes from here, with no network needed.
+function fallbackTitles() {
+  return easyTitles(JSON.parse(readFileSync(new URL('../public/easy-pool.json', import.meta.url), 'utf8')));
+}
+
+// Where new pairs come from, for one queue: the popular pool, the pool again ignoring the used list,
+// then the built-in list. A slot being replaced is part of `taken`, so it is not drawn again.
+function pairSources(slots, blocked) {
+  const taken = (slot) => takenPairKeys(slot ? [...slots, slot] : slots);
+  return {
+    draw: (slot) => drawDistinctPair(taken(slot), new Date(), blocked),
+    relaxed: (slot) => drawDistinctPair(taken(slot), new Date(), new Set()),
+    fallback: () => pickFallbackPair(fallbackTitles(), { taken: taken(), blocked }),
+  };
+}
+
+// Both bots on a slot. When the pair turns out to have no route at all, a new pair is drawn for
+// the slot (marked redrawn on the desk) and solved, again and again: first from the popular pool,
+// then from the built-in list.
+function solveSlot(slot, slots, blocked) {
+  return solveWithRedraws(slot, {
+    solve: (current) => solvePair(current.startTitle, current.goalTitle, geminiComplete, {
+      bfs: current.bfs,
+      reasoner: current.reasoner,
+    }),
+    ...pairSources(slots, blocked),
   });
+}
+
+// A queued pair whose article was deleted since it was drawn (or became a disambiguation page, or
+// both titles became the same article) is replaced before anything else reads its titles. It is
+// replaced as often as needed; a network error is not an answer and is thrown instead.
+async function ensureExistingPair(slot, slots, usedTitles) {
+  const blocked = usedTitles || await usedBlocked();
+  return replaceInvalidPair(slot, { check: confirmedArticle, ...pairSources(slots, blocked) });
 }
 
 async function polishBfs(slot) {
@@ -102,6 +128,34 @@ async function polishBfs(slot) {
   if (!confirmed?.checked) throw new Error('unverified path');
   if (confirmed === slot.bfs) return slot;
   return { ...slot, bfs: confirmed };
+}
+
+// Everything the head of the queue needs before it is staged or published: its articles exist, its
+// route still works (links change over the days a pair waits in the queue), and both bots have a
+// result. A pair that fails any of these is redrawn. Mutates slots[0] and saves the board.
+async function prepareHead(slots, publishedDateKey) {
+  const existing = await ensureExistingPair(slots[0], slots);
+  if (existing !== slots[0]) {
+    slots[0] = existing;
+    await saveBoard(slots, publishedDateKey);
+  }
+  const { bfs, stale } = await recheckBfs(slots[0].bfs);
+  if (stale) {
+    console.log(`route no longer works, searching again: ${slots[0].startTitle} -> ${slots[0].goalTitle}`);
+    slots[0] = { ...slots[0], bfs: null };
+  } else if (bfs !== slots[0].bfs) {
+    slots[0] = { ...slots[0], bfs };
+  }
+  if (stale || botMissing(slots[0].bfs) || botMissing(slots[0].reasoner)) {
+    console.log(`solving ${slots[0].startTitle} -> ${slots[0].goalTitle}`);
+    slots[0] = await solveSlot(slots[0], slots, await usedBlocked());
+    await saveBoard(slots, publishedDateKey);
+  }
+  const polished = await polishBfs(slots[0]);
+  if (polished !== slots[0]) {
+    slots[0] = polished;
+    await saveBoard(slots, publishedDateKey);
+  }
 }
 
 // Bot results are saved into the slot they were computed for (original), re-read in a transaction,
@@ -177,16 +231,22 @@ async function rememberPlayed(start, goal) {
   });
 }
 
+// A queue that is short, empty, or has blank slots is filled up. A pair comes from the popular pool,
+// and from the built-in list when the pool is unreachable, so this never fails for lack of a pair.
 async function ensureSlots(blocked) {
   let board = await loadBoard();
   if (board.slots.length >= LOTTERY_DAYS && board.slots.every((slot) => slot.startTitle && slot.goalTitle)) {
     return board;
   }
-  const slots = await appendPairs(
-    board.slots,
-    (taken) => drawDistinctPair(taken, new Date(), blocked),
-  );
+  const draw = (taken) => drawWithFallback({
+    draw: () => drawDistinctPair(taken, new Date(), blocked),
+    relaxed: () => drawDistinctPair(taken, new Date(), new Set()),
+    fallback: () => pickFallbackPair(fallbackTitles(), { taken, blocked }),
+  });
+  const filled = await fillBlankSlots(board.slots, draw);
+  const slots = await appendPairs(filled, draw);
   await saveBoard(slots, board.publishedDateKey);
+  console.log(`queue was short or had blank slots, now ${slots.length} slots`);
   board = await loadBoard();
   return board;
 }
@@ -296,43 +356,38 @@ async function stageTomorrow(today) {
   const snap = await dailyRef().get();
   const staged = snap.exists ? snap.get('next') : null;
   const board = await loadBoard();
-  const queued = board.slots[0];
-  if (staged?.dateKey === tomorrow && queued?.dateKey === tomorrow
-    && sameTitle(staged.startArticleTitle, await canonicalOrEmpty(queued.startTitle))
-    && sameTitle(staged.targetArticleTitle, await canonicalOrEmpty(queued.goalTitle))) {
-    console.log(`already staged ${tomorrow}`);
-    return;
-  }
   if (board.publishedDateKey !== today) {
     console.log('today is not published yet, nothing to stage');
     return;
   }
   const slots = board.slots.slice();
+  if (slots.length && slotsNeedRedating(slots, tomorrow)) {
+    // A skipped run or a hand edit left the queue dated wrongly; put it back in a row.
+    console.log(`queue dates were ${slots.map((slot) => slot.dateKey).join(', ')}, now from ${tomorrow}`);
+    slots.splice(0, slots.length, ...redateSlots(slots, tomorrow));
+    await saveBoard(slots, board.publishedDateKey);
+  }
   const head = slots[0];
-  if (!head?.startTitle || !head?.goalTitle || head.dateKey !== tomorrow) {
-    console.log(`queue head is ${head?.dateKey || 'empty'}, not ${tomorrow}`);
+  if (!head?.startTitle || !head?.goalTitle) {
+    console.log('queue head is empty, nothing to stage');
     return;
   }
-  const existing = await ensureExistingPair(head, slots);
-  if (existing !== head) {
-    slots[0] = existing;
-    await saveBoard(slots, board.publishedDateKey);
+  // Staged already, and both articles still fine (the evening runs repeat this check, so a pair that
+  // lost an article after staging is replaced and staged again before midnight).
+  if (staged?.dateKey === tomorrow
+    && sameTitle(staged.startArticleTitle, await canonicalOrEmpty(head.startTitle))
+    && sameTitle(staged.targetArticleTitle, await canonicalOrEmpty(head.goalTitle))
+    && !(await pairProblem(head.startTitle, head.goalTitle))) {
+    console.log(`already staged ${tomorrow}`);
+    return;
   }
-  if (botMissing(slots[0].bfs) || botMissing(slots[0].reasoner)) {
-    console.log(`solving ${slots[0].startTitle} -> ${slots[0].goalTitle}`);
-    slots[0] = await solveSlot(slots[0], slots, await usedBlocked());
-    await saveBoard(slots, board.publishedDateKey);
-  }
-  const polished = await polishBfs(slots[0]);
-  if (polished !== slots[0]) {
-    slots[0] = polished;
-    await saveBoard(slots, board.publishedDateKey);
-  }
+  await prepareHead(slots, board.publishedDateKey);
   const start = await canonicalTitle(slots[0].startTitle);
   const goal = await canonicalTitle(slots[0].goalTitle);
   const stamp = israelMidnightMs(tomorrow);
-  if (staged?.dateKey === tomorrow) {
-    // The admin changed tomorrow's pair after it was staged.
+  if (staged?.dateKey === tomorrow
+    && !(sameTitle(staged.startArticleTitle, start) && sameTitle(staged.targetArticleTitle, goal))) {
+    // The admin changed tomorrow's pair after it was staged, or one of its articles was replaced.
     await dropStagedScores(staged.startArticleTitle, staged.targetArticleTitle, stamp);
   }
   await createBotScores(slots[0], start, goal, stamp);
@@ -381,34 +436,51 @@ async function restorePublished(board, today) {
   console.log(`restored ${kept.startTitle} -> ${kept.goalTitle}`);
 }
 
-// A failure to stage tomorrow's pair used to be only printed, so the job stayed green and nobody
-// knew until midnight. The run still goes on to publish (that matters more), then ends red.
-let stagingError = null;
+// Steps that fail are collected, never allowed to stop the steps after them (a failed staging must
+// not stop the publish, a failed audit must not stop the live-pair check), and the run ends red when
+// any step failed, so the failure is visible. A step is first tried again a few times after a wait:
+// a Wikipedia or Google outage of a few minutes then costs nothing. The scheduled runs that follow
+// during the day are the catch-up for anything that still failed.
+const problems = [];
+
+async function step(name, action) {
+  try {
+    await retryTransient(action, {
+      tries: Number(process.env.LOTTERY_STEP_TRIES) || 3,
+      delaysMs: process.env.LOTTERY_STEP_TRIES ? [1000] : [60000, 120000],
+      onRetry: (error, attempt) => console.error(`${name}: attempt ${attempt} failed (${error?.message || error}), trying again after a wait`),
+    });
+  } catch (error) {
+    console.error(error);
+    problems.push({ name, error });
+    console.error(`::error title=${name} failed::${error?.message || error}`);
+  }
+}
 
 async function main() {
   const hour = israelHour(new Date());
   const manual = process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' || process.env.LOTTERY_FORCE === '1';
+  // Fill a short or empty queue first: staging and publishing both need a head.
+  await step('Refilling the queue', async () => {
+    await ensureSlots(usedTitleSet(await ensureUsedTitles()));
+  });
   const publishedToday = (await loadBoard()).publishedDateKey === israelDateKey(new Date());
   const plan = planRun({ hour, manual, publishedToday });
-  if (plan.stage) {
-    try {
-      await stageTomorrow(israelDateKey(new Date()));
-    } catch (error) {
-      console.error(error);
-      stagingError = error;
-      console.error(`::error title=Staging tomorrow's pair failed::${error?.message || error}`);
-    }
-  }
+  if (plan.stage) await step("Staging tomorrow's pair", () => stageTomorrow(israelDateKey(new Date())));
   if (!plan.publish) {
     console.log(hour >= 20 ? 'evening run, nothing more to do' : 'not near midnight in Israel, today is already published');
     return;
   }
   if (hour > 6 && hour !== 23 && !manual) console.log("catch-up: today's pair was never published");
+  await step("Publishing today's pair", publishToday);
+}
+
+async function publishToday() {
   await waitForIsraelMidnight();
   const now = new Date();
   const today = israelDateKey(now);
   const usedTitles = await ensureUsedTitles();
-  let board = await ensureSlots(usedTitleSet(usedTitles));
+  const board = await ensureSlots(usedTitleSet(usedTitles));
   if (board.publishedDateKey === today) {
     console.log('already published');
     await restorePublished(board, today);
@@ -416,34 +488,84 @@ async function main() {
   }
 
   const slots = board.slots.slice();
-  const head = slots[0];
-  if (!head?.startTitle || !head?.goalTitle) throw new Error('empty queue');
-  const existing = await ensureExistingPair(head, slots);
-  if (existing !== head) {
-    slots[0] = existing;
-    await saveBoard(slots, board.publishedDateKey);
-  }
-  if (botMissing(slots[0].bfs) || botMissing(slots[0].reasoner)) {
-    console.log(`solving ${slots[0].startTitle} -> ${slots[0].goalTitle}`);
-    slots[0] = await solveSlot(slots[0], slots, await usedBlocked());
-    await saveBoard(slots, board.publishedDateKey);
-  }
-
-  const polished = await polishBfs(slots[0]);
-  if (polished !== slots[0]) {
-    slots[0] = polished;
-    await saveBoard(slots, board.publishedDateKey);
-  }
-
+  if (!slots[0]?.startTitle || !slots[0]?.goalTitle) throw new Error('empty queue');
+  await prepareHead(slots, board.publishedDateKey);
   await publishSlot(slots[0], today);
 
-  const drawn = await drawDistinctPair(takenPairKeys(slots), now, await usedBlocked());
+  const blocked = await usedBlocked();
+  const sources = pairSources(slots, blocked);
+  const drawn = await drawWithFallback({
+    draw: () => sources.draw(),
+    relaxed: () => sources.relaxed(),
+    fallback: sources.fallback,
+  });
   const shifted = shiftBoard(slots, today, drawn);
   const last = shifted.length - 1;
   console.log(`new fifth ${shifted[last].startTitle} -> ${shifted[last].goalTitle}`);
   await saveBoard(shifted, today);
   console.log(`queue now starts ${shifted[0].dateKey}`);
   await restorePublished(await loadBoard(), today);
+}
+
+// Queued pairs behind the head are checked on every run: a pair that lost an article days before its
+// turn is replaced now, not at the evening before it is staged. (The head is checked by staging and
+// publishing.) The replaced slot is solved later by the backfill.
+async function auditQueue() {
+  const board = await loadBoard();
+  const blocked = await usedBlocked();
+  const slots = board.slots.map((slot) => ({ ...slot }));
+  for (let index = 1; index < slots.length; index += 1) {
+    const slot = slots[index];
+    if (!slot.startTitle || !slot.goalTitle) continue;
+    const fixed = await ensureExistingPair(slot, slots, blocked);
+    if (fixed === slot) continue;
+    await storeSlot(index, fixed, slot);
+    slots[index] = fixed;
+  }
+}
+
+// Today's pair is live, people are playing it, and one of its articles is deleted: nobody who has
+// not played yet can start the game. It is replaced for the same date, by a pair whose route was
+// found, once Wikipedia has said "missing" twice (and answered for a control article). Results
+// already saved stay as they are; see LOTTERY.md for the trade-off. A transient error never replaces
+// anything.
+async function guardLivePair(today) {
+  const snap = await dailyRef().get();
+  const data = snap.exists ? snap.data() : null;
+  if (!data || data.lotteryDateKey !== today) return;
+  const start = data.startArticleTitle;
+  const goal = data.targetArticleTitle;
+  if (!start || !goal) return;
+  const gone = await livePairGone(start, goal);
+  if (!gone) return;
+  console.error(`::warning title=Today's pair lost an article::${gone} no longer exists, replacing today's pair`);
+  const board = await loadBoard();
+  const blocked = await usedBlocked();
+  const slots = board.slots;
+  const dead = blankSlot(today, start, goal);
+  let fresh = await replaceInvalidPair(dead, { check: confirmedArticle, ...pairSources(slots, blocked) });
+  fresh = await solveSlot(fresh, [...slots], blocked);
+  const newStart = await canonicalTitle(fresh.startTitle);
+  const newGoal = await canonicalTitle(fresh.goalTitle);
+  const stamp = israelMidnightMs(today);
+  // The bot rows of the dead pair go (they describe a route through a deleted page). Players' rows
+  // are never touched.
+  await dropStagedScores(start, goal, stamp);
+  const replaced = [
+    ...(Array.isArray(data.replaced) ? data.replaced : []).slice(-4),
+    { startArticleTitle: start, targetArticleTitle: goal, missing: gone, at: Timestamp.now() },
+  ];
+  await dailyRef().set({
+    startArticleTitle: newStart,
+    targetArticleTitle: newGoal,
+    timestamp: Timestamp.fromMillis(stamp),
+    lotteryDateKey: today,
+    replaced,
+  }, { merge: true });
+  await rememberPlayed(newStart, newGoal);
+  await saveLastPublished({ startTitle: newStart, goalTitle: newGoal, stamp, dateKey: today });
+  console.log(`replaced today's pair ${start} -> ${goal} with ${newStart} -> ${newGoal}`);
+  await createBotScores(fresh, newStart, newGoal, stamp);
 }
 
 // Fill in whatever is missing: bot results on queued slots (a failed run, or a pair the admin
@@ -512,13 +634,23 @@ async function dryRun() {
   console.log(`israel ${today} hour ${israelHour(now)}; queue published for ${board.publishedDateKey || '-'}`);
   console.log(`live pair: ${live.start} -> ${live.goal} (${live.dateKey}, live=${live.live})`);
   console.log(`staged next: ${data?.next ? `${data.next.startArticleTitle} -> ${data.next.targetArticleTitle} (${data.next.dateKey})` : '-'}`);
+  if (data?.next?.startArticleTitle && data?.next?.targetArticleTitle) {
+    const problem = await pairProblem(data.next.startArticleTitle, data.next.targetArticleTitle);
+    console.log(`staged next pair: ${problem ? `PROBLEM (${problem}), the evening run would stage a new pair` : 'articles fine'}`);
+  }
   if (live.live && live.start && live.goal) {
-    const stamp = israelMidnightMs(live.dateKey);
-    const start = await canonicalTitle(live.start);
-    const goal = await canonicalTitle(live.goal);
-    const bfs = (await scoreRef(botScoreId(stamp, start, goal)).get()).exists;
-    const reasoner = (await scoreRef(reasonerScoreId(stamp, start, goal)).get()).exists;
-    console.log(`today's bot scores: bfs=${bfs ? 'stored' : 'MISSING'} reasoner=${reasoner ? 'stored' : 'MISSING'}`);
+    const problem = await pairProblem(live.start, live.goal);
+    console.log(`live pair: ${problem === 'missing' ? 'ARTICLE MISSING, a real run would replace it (after confirming twice)' : `articles fine${problem ? ` (${problem}, left alone)` : ''}`}`);
+    const heartbeat = data?.healthCheckedAt?.toDate?.();
+    console.log(`last healthy run: ${heartbeat ? heartbeat.toISOString() : 'none recorded yet'}`);
+    if (problem !== 'missing') {
+      const stamp = israelMidnightMs(live.dateKey);
+      const start = await canonicalTitle(live.start);
+      const goal = await canonicalTitle(live.goal);
+      const bfs = (await scoreRef(botScoreId(stamp, start, goal)).get()).exists;
+      const reasoner = (await scoreRef(reasonerScoreId(stamp, start, goal)).get()).exists;
+      console.log(`today's bot scores: bfs=${bfs ? 'stored' : 'MISSING'} reasoner=${reasoner ? 'stored' : 'MISSING'}`);
+    }
   }
   const describe = (result) => {
     if (!result) return 'none';
@@ -535,24 +667,41 @@ async function dryRun() {
   for (const slot of board.slots) {
     const missing = slotNeedsSolving(slot);
     const redrawn = slot.redrawn ? ` | redrawn ${slot.redrawn.count}x from ${slot.redrawn.startTitle} -> ${slot.redrawn.goalTitle}` : '';
-    const gone = (await titlesExist(slot.startTitle, slot.goalTitle)) ? '' : ' | ARTICLE MISSING, WOULD REDRAW';
+    const problem = slot.startTitle && slot.goalTitle ? await pairProblem(slot.startTitle, slot.goalTitle) : 'empty';
+    const gone = problem ? ` | ARTICLE PROBLEM (${problem}), WOULD REDRAW` : '';
     console.log(`slot ${slot.dateKey}: ${slot.startTitle} -> ${slot.goalTitle} | bfs ${describe(slot.bfs)} | reasoner ${describe(slot.reasoner)}${redrawn}${gone}${missing ? ' | WOULD SOLVE' : ''}`);
   }
 }
 
+// The public daily document carries the time of the last run that finished with no failed step.
+// The Netlify watchdog (netlify/functions/lottery-watchdog.js) reads it, so the owner is told when
+// runs stop or keep failing, whatever the reason (GitHub schedule disabled or skipped, a bug, an outage).
+async function writeHeartbeat() {
+  await dailyRef().set({ healthCheckedAt: Timestamp.now() }, { merge: true });
+}
+
 async function run() {
+  // A Wikipedia outage of a few minutes is waited out inside each request (growing waits), and a
+  // request that stalls is cut after 45 seconds and sent again.
+  configureWikiRetry({ networkRetries: 6, timeoutMs: 45000, baseDelayMs: 1000 });
   if (process.env.LOTTERY_DRY_RUN === '1') {
     await dryRun();
     return;
   }
   await main();
-  try {
-    await backfill(israelDateKey(new Date()));
-  } catch (error) {
-    console.error(error);
+  const today = israelDateKey(new Date());
+  await step('Checking the queue', auditQueue);
+  await step("Checking today's live pair", () => guardLivePair(today));
+  await step('Backfilling bot results', () => backfill(today));
+  if (!problems.length) {
+    try {
+      await writeHeartbeat();
+    } catch (error) {
+      console.error(error);
+    }
   }
   // A search that ran out of time may still have requests open.
-  process.exit(stagingError ? 1 : 0);
+  process.exit(problems.length ? 1 : 0);
 }
 
 const entry = process.argv[1];

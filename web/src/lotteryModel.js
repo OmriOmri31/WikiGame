@@ -104,6 +104,19 @@ export function boardReady(board) {
     && board.slots.every((slot) => slot.startTitle && slot.goalTitle && slot.dateKey);
 }
 
+// A slot whose pair was emptied (a desk edit, a half-written board) gets a new pair, with its date kept.
+export async function fillBlankSlots(slots, draw) {
+  const next = slots.map((slot) => ({ ...slot }));
+  const taken = takenPairKeys(next);
+  for (let index = 0; index < next.length; index += 1) {
+    if (next[index].startTitle && next[index].goalTitle) continue;
+    const pair = await draw(taken);
+    next[index] = blankSlot(next[index].dateKey, pair.start, pair.goal);
+    taken.add(pairKey(pair.start, pair.goal));
+  }
+  return next;
+}
+
 export async function appendPairs(slots, draw, now = new Date()) {
   const next = slots.map((slot) => ({ ...slot }));
   const taken = takenPairKeys(next);

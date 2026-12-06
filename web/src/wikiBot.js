@@ -36,6 +36,28 @@ function stopped() {
   return error;
 }
 
+// How the server job treats a Wikipedia outage. The browser keeps the defaults (no retry on a
+// dropped connection, no request timeout), so a player still sees an error at once. The lottery job
+// sets a policy at start: a request that fails to connect, stalls or returns a broken body is sent
+// again with a growing wait, so a short outage never fails a run (and is never read as "article
+// missing"). Waits are baseDelayMs * 2^attempt, at most maxDelayMs.
+const retryPolicy = { networkRetries: 0, timeoutMs: 0, baseDelayMs: 400, maxDelayMs: 60000 };
+
+export function configureWikiRetry(options = {}) {
+  Object.assign(retryPolicy, options);
+}
+
+function backoffMs(attempt) {
+  return Math.min(retryPolicy.maxDelayMs, retryPolicy.baseDelayMs * (2 ** attempt));
+}
+
+function requestSignal(signal) {
+  if (!retryPolicy.timeoutMs || typeof AbortSignal.timeout !== 'function') return signal;
+  const timeout = AbortSignal.timeout(retryPolicy.timeoutMs);
+  if (!signal) return timeout;
+  return typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : signal;
+}
+
 // params.signal (an AbortSignal) stops a search that ran out of time, so it doesn't keep
 // sending requests while the next attempt runs.
 async function wikiGet(allParams, attempt = 0) {
@@ -51,20 +73,25 @@ async function wikiGet(allParams, attempt = 0) {
   });
 
   let response;
+  let data;
   try {
-    response = await fetch(url, { headers: WIKI_HEADERS, signal });
+    response = await fetch(url, { headers: WIKI_HEADERS, signal: requestSignal(signal) });
+    if (response.ok) data = await response.json();
   } catch (error) {
     if (signal?.aborted) throw stopped();
+    if (attempt < retryPolicy.networkRetries) {
+      await sleep(backoffMs(attempt), signal);
+      return wikiGet(allParams, attempt + 1);
+    }
     throw error;
   }
-  if ((response.status === 429 || response.status >= 500) && attempt < 5) {
+  if ((response.status === 429 || response.status >= 500) && attempt < Math.max(5, retryPolicy.networkRetries)) {
     const retryAfter = Number(response.headers.get('retry-after'));
-    await sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 400 * (2 ** attempt), signal);
+    await sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoffMs(attempt), signal);
     return wikiGet(allParams, attempt + 1);
   }
   if (!response.ok) throw new Error('wiki');
 
-  const data = await response.json();
   if (data?.error?.code === 'maxlag' && attempt < 5) {
     await sleep((Number(data.error.lag) || 1) * 1000, signal);
     return wikiGet(allParams, attempt + 1);
