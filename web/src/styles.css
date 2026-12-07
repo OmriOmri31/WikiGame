@@ -2658,7 +2658,8 @@ body:has(.stage-home) { background: #ffffff; }
   text-align: center;
 }
 
-/* Tertiary home action: same shape as the outlined secondary button, quieter than the two play CTAs. */
+/* Tertiary home action: same shape as the free-game button, but tinted with
+   the app's existing accent tokens so it doesn't look like a second outline. */
 .stage-home .home-results-button {
   display: inline-flex;
   align-items: center;
@@ -2669,12 +2670,12 @@ body:has(.stage-home) { background: #ffffff; }
   margin-top: 10px;
   padding: 10px 16px;
   border-radius: 14px;
-  background: transparent;
+  background: var(--tint);
   color: var(--home-ink);
   font-weight: 600;
   text-align: center;
   cursor: pointer;
-  box-shadow: inset 0 0 0 1.5px var(--home-ink);
+  box-shadow: inset 0 0 0 1.5px var(--home-blue);
 }
 
 .stage-home .home-results-chevron {
@@ -2714,9 +2715,11 @@ body:has(.stage-home) { background: #ffffff; }
 
 @media (hover: hover) {
   .stage-home .primary:hover:not(:disabled) { background: var(--home-blue-pressed); }
-  .stage-home .secondary:hover:not(:disabled),
-  .stage-home .home-results-button:hover {
+  .stage-home .secondary:hover:not(:disabled) {
     background: color-mix(in srgb, var(--home-blue) 10%, transparent);
+  }
+  .stage-home .home-results-button:hover {
+    background: var(--highlight);
   }
 }
 
@@ -2747,9 +2750,12 @@ html[data-theme="dark"] .stage.stage-home {
 
 html[data-theme="dark"] body:has(.stage-home) { background: #111111; }
 
-html[data-theme="dark"] .stage-home .secondary,
-html[data-theme="dark"] .stage-home .home-results-button {
+html[data-theme="dark"] .stage-home .secondary {
   box-shadow: inset 0 0 0 1.5px rgba(244, 244, 245, 0.85);
+}
+
+html[data-theme="dark"] .stage-home .home-results-button {
+  box-shadow: inset 0 0 0 1.5px var(--home-blue);
 }
 
 html[data-theme="dark"] .stage-home input {
